@@ -1,0 +1,19 @@
+{
+  "name": "kreo-keyboard-challenge-bot",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Configurable Playwright bot for Type-Rift (kreo-tech.com).",
+  "type": "module",
+  "scripts": {
+    "start": "node bot.js",
+    "debug": "cross-env DEBUG=true HEADLESS=false node bot.js",
+    "diagnose": "node diagnose-canvas.mjs"
+  },
+  "dependencies": {
+    "dotenv": "^16.5.0",
+    "playwright": "^1.55.0"
+  },
+  "devDependencies": {
+    "cross-env": "^7.0.3"
+  }
+}
