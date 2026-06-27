@@ -16,6 +16,7 @@ import { chromium } from "playwright";
 import dotenv from "dotenv";
 import fs from "fs";
 import path from "path";
+import os from "os";
 
 dotenv.config();
 
@@ -26,6 +27,7 @@ const config = {
   callSign:      process.env.CALL_SIGN       ?? `guest${Math.floor(Math.random() * 10000)}`,
   headless:      (process.env.HEADLESS       ?? "false").toLowerCase() === "true",
   slowMoMs:      Number(process.env.SLOW_MO_MS     ?? 0),
+  authMode:      process.env.AUTH_MODE       ?? "guest",
 
   // Typing speed in characters per second.
   // Anti-cheat thresholds: impossible <4 ms, machine <12 ms, robotic ~95±5 ms avg.
@@ -51,6 +53,9 @@ const config = {
   // Auto-stop after N seconds (0 = run until game ends).
   maxRunSeconds: Number(process.env.MAX_RUN_SECONDS ?? 0),
 
+  // Typo probability per character (0 = perfect typing, e.g. 0.06 = 6% mistake probability)
+  typoRate:      Number(process.env.TYPO_RATE ?? 0),
+
   logFile:       process.env.LOG_FILE               ?? "runs.log",
 };
 
@@ -58,6 +63,7 @@ const config = {
 
 const randomInt   = (lo, hi) => Math.floor(Math.random() * (hi - lo + 1)) + lo;
 const randomFloat = (lo, hi) => Math.random() * (hi - lo) + lo;
+const sleep       = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Normalise raw canvas text → the exact string the game expects as keystrokes.
@@ -82,19 +88,55 @@ function normalise(raw) {
     .replace(/[^a-z0-9 \-_?.\/]/g, "");
 }
 
-/** Inter-key interval in ms with ±20 % jitter. */
-function interKeyMs() {
-  const base = 1000 / randomFloat(config.minCps, config.maxCps);
-  return Math.max(30, Math.round(base * randomFloat(0.80, 1.22)));
+const LEFT_HAND = new Set("qwerasdfzxcvtgb");
+const RIGHT_HAND = new Set("yuiophjklnm");
+
+/** Key hold duration in ms with character-based variance. */
+function getDwellMs(ch) {
+  let dwell = randomInt(config.minDwellMs, config.maxDwellMs);
+  if (ch === " " || ch === "?" || ch === "_") {
+    dwell += randomInt(6, 12);
+  }
+  return dwell;
 }
 
-/** Key hold duration in ms. */
-const dwellMs = () => randomInt(config.minDwellMs, config.maxDwellMs);
+/** Inter-key interval in ms with human hand-alternation and punctuation delays. */
+function interKeyMs(prevChar, nextChar) {
+  const base = 1000 / randomFloat(config.minCps, config.maxCps);
+  let delay = base;
+
+  // Add random jitter
+  delay *= randomFloat(0.80, 1.20);
+
+  // Special/connector delays
+  if (nextChar === "-" || nextChar === "_" || nextChar === "?" || nextChar === "." || nextChar === "/") {
+    delay += randomInt(40, 70);
+  } else if (nextChar === " ") {
+    delay += randomInt(20, 40);
+  } else if (prevChar) {
+    const prevLeft = LEFT_HAND.has(prevChar);
+    const nextLeft = LEFT_HAND.has(nextChar);
+    if (prevLeft === nextLeft) {
+      // Same hand transition is slower
+      delay += randomInt(12, 28);
+    } else {
+      // Opposite hand transition is faster
+      delay = Math.max(15, delay - randomInt(5, 12));
+    }
+  }
+
+  return Math.max(14, Math.round(delay));
+}
 
 // ─── Canvas probe ─────────────────────────────────────────────────────────────
 
 async function installCanvasProbe(context) {
   await context.addInitScript(() => {
+    // Hide webdriver automation indicator
+    Object.defineProperty(navigator, 'webdriver', {
+      get: () => undefined
+    });
+
     if (globalThis.__kreoProbeInstalled) return;
     globalThis.__kreoProbeInstalled = true;
 
@@ -146,6 +188,43 @@ async function enterGuestRun(page) {
   console.log("  Game screen active.");
 }
 
+async function enterAuthenticatedRun(page) {
+  await page.bringToFront();
+  console.log("\n  [AUTH] Checking authentication state...");
+  
+  // Wait to see if already logged in or if we need to sign in
+  const isLoggedIn = await page.evaluate(() => {
+    const el = document.getElementById("topAuthState");
+    return el && el.textContent.trim() === "Ranked";
+  });
+
+  if (!isLoggedIn) {
+    console.log("  [AUTH] Not authenticated. Waiting for manual Google Sign-In in the browser window...");
+    console.log("  Please click 'SIGN IN' and complete your authentication...");
+    
+    // Wait until topAuthState text is "Ranked" (authenticated mode)
+    await page.waitForFunction(() => {
+      const el = document.getElementById("topAuthState");
+      return el && el.textContent.trim() === "Ranked";
+    }, { timeout: 300000, polling: 1000 }); // up to 5 minutes to log in
+  }
+
+  console.log("  [AUTH] Authentication confirmed (Ranked)!");
+  await sleep(1000); // brief pause for UI state sync
+
+  console.log("  Clicking PLAY NOW…");
+  // The play now button for authenticated users is missionPlayButton
+  await page.locator("#missionPlayButton").click({ timeout: 20000 });
+
+  // Game calls show("game") → document.body.dataset.screen = "game".
+  await page.waitForFunction(
+    () => document.body.dataset.screen === "game",
+    { timeout: 25000, polling: 50 }
+  );
+  console.log("  Game screen active.");
+}
+
+
 // ─── Target selection ─────────────────────────────────────────────────────────
 
 /**
@@ -164,6 +243,12 @@ async function pickTarget(page, { cooldownMap, currentWord }) {
   // DEBUG
   if (cooldownMap.size > 0) {
     console.log(`  [DBG] cooldownMap has ${cooldownMap.size} entries, cooled keys: ${Object.keys(cooled).join(",")}`);
+  }
+
+  const nowMs = Date.now();
+  // DEBUG
+  if (cooldownMap.size > 0) {
+    console.log(`  [DBG] pickTarget input: cooled=${JSON.stringify(cooled)} nowMs=${nowMs}`);
   }
 
   const raw = await page.evaluate(
@@ -247,19 +332,17 @@ async function pickTarget(page, { cooldownMap, currentWord }) {
 
       for (const [word, info] of words) {
         // Confirm the word is a real on-screen enemy:
-        //   - appeared ≥5 times in the TTL window (rules out single-frame noise)
-        //   - appeared ≥2 times in the last 200 ms (confirms it's still there)
+        //   - must be currently drawing on screen (fresh >= 2) to rule out dead/exploded words
+        if (info.fresh < 2) continue;
+        //   - appeared ≥3 times in the TTL window (rules out single-frame noise)
         //   - OR the game itself highlighted it cyan (the active target)
-        if (!info.cyan && (info.count < 5 || info.fresh < 2)) continue;
+        if (!info.cyan && info.count < 3) continue;
 
         // Skip mid-type fragments (suffixes and prefixes of current word).
         if (suppressFragments.has(word)) continue;
 
         // Skip words still on cooldown.
         if (cooled[word] && cooled[word] > nowMs) continue;
-
-        // DEBUG: if this is the last word typed and it's supposedly on cooldown, log it
-        // (This code runs in browser context, use console.log to see in Node stdout via Playwright)
 
         const dx   = info.x - cx;
         const dy   = info.y - cy;
@@ -275,7 +358,7 @@ async function pickTarget(page, { cooldownMap, currentWord }) {
 
       return best;
     },
-    { ttl: config.wordTtlMs, cw: currentWord, cooled, nowMs: Date.now() }
+    { ttl: config.wordTtlMs, cw: currentWord, cooled, nowMs }
   ).catch(() => null);
 
   // Debug: log what the evaluate saw
@@ -303,6 +386,12 @@ const DIRECT_KEY = {
 // and fires event.key correctly for the game's ke() handler.
 const SHIFT_CHARS = new Set(["_", "?"]);
 
+const WRONG_CHARS = "abcdefghijklmnopqrstuvwxyz";
+function getWrongChar(correctChar) {
+  const filtered = WRONG_CHARS.replace(correctChar, "");
+  return filtered[Math.floor(Math.random() * filtered.length)];
+}
+
 async function typeWord(page, word) {
   const clean = normalise(word);
   if (!clean) return;
@@ -310,19 +399,62 @@ async function typeWord(page, word) {
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
 
+    // Typo simulation: inject a mistyped key based on config.typoRate
+    // Skip the first character (i > 0) to avoid target-switching issues
+    if (i > 0 && config.typoRate > 0 && Math.random() < config.typoRate) {
+      const wrong = getWrongChar(ch);
+      const wrongKey = DIRECT_KEY[wrong] ?? wrong;
+      
+      // Press the wrong key
+      await page.keyboard.down(wrongKey).catch(() => {});
+      await sleep(getDwellMs(wrong));
+      await page.keyboard.up(wrongKey).catch(() => {});
+      
+      // Fast natural human recovery pause
+      await sleep(randomInt(10, 25));
+    }
+
     if (SHIFT_CHARS.has(ch)) {
       // keyboard.press fires keydown+keyup and sets event.key to "_" or "?".
       await page.keyboard.press(ch).catch(() => {});
-      await page.waitForTimeout(dwellMs());
+      await sleep(getDwellMs(ch));
     } else {
       const key = DIRECT_KEY[ch] ?? ch;
       await page.keyboard.down(key).catch(() => {});
-      await page.waitForTimeout(dwellMs());
+      await sleep(getDwellMs(ch));
       await page.keyboard.up(key).catch(() => {});
     }
 
-    if (i < clean.length - 1) await page.waitForTimeout(interKeyMs());
+    if (i < clean.length - 1) {
+      await sleep(interKeyMs(ch, clean[i + 1]));
+    }
   }
+}
+
+/** Check if Rift Pulse is ready and activate it if health is below threshold. */
+async function checkAndActivatePulse(page) {
+  try {
+    const pulseStatus = await page.evaluate(() => {
+      const readyEl = document.getElementById("pulseReadyText");
+      const healthEl = document.getElementById("healthText");
+      if (!readyEl || !healthEl) return { ready: false, health: 100 };
+      
+      const ready = !readyEl.hidden && readyEl.style.display !== "none";
+      const healthParts = healthEl.innerText.split("/");
+      const health = parseInt(healthParts[0]) || 100;
+      return { ready, health };
+    });
+
+    if (pulseStatus.ready && pulseStatus.health < 60) {
+      console.log(`  [PULSE] Core health at ${pulseStatus.health}/100 - ACTIVATING RIFT PULSE!`);
+      await page.keyboard.press("1").catch(() => {});
+      await sleep(200); // brief pause to let visual effects settle
+      return true;
+    }
+  } catch {
+    // Non-fatal if page context is lost or evaluation fails
+  }
+  return false;
 }
 
 // ─── Logging ─────────────────────────────────────────────────────────────────
@@ -344,25 +476,80 @@ async function run() {
   if (!config.callSign)  throw new Error("CALL_SIGN is required.");
   if (config.minDwellMs < 14) throw new Error("MIN_DWELL_MS must be >= 14.");
 
-  const browser = await chromium.launch({
-    headless: config.headless,
-    slowMo:   config.slowMoMs,
-    args: ["--foreground", "--disable-background-timer-throttling"],
-  });
+  let browser;
+  let context;
+  const userDataDir = path.resolve(".chrome-user-data");
 
-  const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  const launchArgs = [
+    "--foreground",
+    "--disable-background-timer-throttling",
+    "--disable-blink-features=AutomationControlled"
+  ];
+
+  if (config.authMode === "manual") {
+    console.log("  [AUTH] Launching browser with persistent profile...");
+    context = await chromium.launchPersistentContext(userDataDir, {
+      channel:  "chrome", // Use installed Google Chrome to bypass Google bot checks
+      headless: config.headless,
+      slowMo:   config.slowMoMs,
+      viewport: { width: 1280, height: 720 },
+      args:     launchArgs,
+    }).catch(async (err) => {
+      console.log(`  [WARN] Failed to launch Google Chrome: ${err.message}. Falling back to default Chromium...`);
+      return await chromium.launchPersistentContext(userDataDir, {
+        headless: config.headless,
+        slowMo:   config.slowMoMs,
+        viewport: { width: 1280, height: 720 },
+        args:     launchArgs,
+      });
+    });
+  } else {
+    browser = await chromium.launch({
+      headless: config.headless,
+      slowMo:   config.slowMoMs,
+      args:     launchArgs,
+    });
+    context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  }
+
   await installCanvasProbe(context);
-  const page = await context.newPage();
+  const page = context.pages().length > 0 ? context.pages()[0] : await context.newPage();
 
   console.log(`\nOpening: ${config.targetUrl}`);
   await page.goto(config.targetUrl, { waitUntil: "domcontentloaded" });
-  await enterGuestRun(page);
 
-  console.log(`\nCall sign : ${config.callSign}`);
+  if (config.authMode === "manual") {
+    await enterAuthenticatedRun(page);
+  } else {
+    await enterGuestRun(page);
+  }
+
+  let activeCallSign = config.callSign;
+  if (config.authMode === "manual") {
+    const parsed = await page.evaluate(() => {
+      const keys = ["type-rift-profile", "profile"];
+      for (const k of keys) {
+        const val = localStorage.getItem(k);
+        if (val) {
+          try {
+            return JSON.parse(val).username;
+          } catch {}
+        }
+      }
+      return null;
+    }).catch(() => null);
+    if (parsed) {
+      activeCallSign = parsed;
+    } else {
+      activeCallSign = "Authenticated Pilot";
+    }
+  }
+
+  console.log(`\nCall sign : ${activeCallSign}`);
   console.log("Bot active. Ctrl+C to stop.\n");
 
   // Short pause so the canvas starts rendering before we poll.
-  await page.waitForTimeout(300);
+  await sleep(300);
 
   const startedAt = Date.now();
 
@@ -372,6 +559,13 @@ async function run() {
 
   let typedCount  = 0;
   let currentWord = ""; // word being typed right now (used for suffix suppression)
+
+  let isGameRunning = true;
+  const pulseInterval = setInterval(async () => {
+    if (isGameRunning) {
+      await checkAndActivatePulse(page);
+    }
+  }, 150);
 
   // ── Main loop ─────────────────────────────────────────────────────────────
   while (true) {
@@ -384,7 +578,16 @@ async function run() {
       break;
     }
     if (config.maxRunSeconds > 0 && (Date.now() - startedAt) / 1000 >= config.maxRunSeconds) {
-      console.log(`\nMax run time (${config.maxRunSeconds}s) reached.`);
+      console.log(`\nMax run time (${config.maxRunSeconds}s) reached. Stopping bot typing and waiting for core defeat...`);
+      try {
+        await page.waitForFunction(
+          () => document.body.dataset.screen === "score",
+          { timeout: 45000, polling: 500 }
+        );
+        console.log("  Score screen reached after core defeat!");
+      } catch (err) {
+        console.log("  [WARN] Timed out waiting for score screen after stopping typing.");
+      }
       break;
     }
 
@@ -393,16 +596,12 @@ async function run() {
 
     if (!word) {
       currentWord = "";
-      await page.waitForTimeout(config.pollMs);
+      await sleep(config.pollMs);
       continue;
     }
 
-    // Set cooldown BEFORE typing to lock the word immediately.
-    // cooldown = typing time estimate + 300ms kill-processing buffer.
-    // At minCps=8, each char ~125ms + dwell ~50ms = ~175ms/char.
-    const typingEstimateMs = word.length * 175 + 300;
-    const cooldownMs = Math.max(config.wordCooldownMs, typingEstimateMs);
-    cooldownMap.set(word, Date.now() + cooldownMs);
+    // Lock the word with a temporary long cooldown during typing.
+    cooldownMap.set(word, Date.now() + 30000);
 
     currentWord = word;
     console.log(`  → "${word}"`);
@@ -410,21 +609,29 @@ async function run() {
     currentWord = "";
     typedCount++;
 
-    // Debug: verify cooldown is set
-    const exp = cooldownMap.get(word);
-    const remaining = exp ? Math.round((exp - Date.now()) / 1000 * 10) / 10 : 0;
-    if (remaining <= 0) console.log(`  [WARN] cooldown for "${word}" already expired! (${remaining}s)`);
+    // Set actual cooldown AFTER typing finishes to prevent duplicate typing.
+    cooldownMap.set(word, Date.now() + config.wordCooldownMs);
+
+    // Clear the draw records buffer to erase historical fragments
+    await page.evaluate(() => {
+      if (globalThis.__kreoDrawRecords) {
+        globalThis.__kreoDrawRecords.length = 0;
+      }
+    }).catch(() => {});
 
     if (typedCount % 10 === 0) {
       console.log(`  [${typedCount} words | ${((Date.now() - startedAt) / 1000).toFixed(0)}s]`);
     }
 
     // Brief natural inter-word pause — also lets the game register the kill.
-    await page.waitForTimeout(randomInt(60, 120));
+    await sleep(randomInt(20, 45));
   }
 
+  isGameRunning = false;
+  clearInterval(pulseInterval);
+
   // ── Score card ────────────────────────────────────────────────────────────
-  await page.waitForTimeout(1200);
+  await sleep(1200);
   const get = (sel) => page.locator(sel).innerText().catch(() => "n/a");
   const [score, time, wpm, accuracy, kills] = await Promise.all([
     get("#finalScore"), get("#finalTime"), get("#finalWpm"),
@@ -432,7 +639,7 @@ async function run() {
   ]);
 
   const result = {
-    callSign:   config.callSign,
+    callSign:   activeCallSign,
     score:      score.trim(),
     time:       time.trim(),
     wpm:        wpm.trim(),
@@ -441,6 +648,8 @@ async function run() {
     wordsTyped: typedCount,
     runSeconds: Math.round((Date.now() - startedAt) / 1000),
   };
+
+  const submissionStatus = await get("#scoreSubmissionStatus");
 
   console.log("\n══════════════════════════════════════");
   console.log("  RUN COMPLETE");
@@ -452,10 +661,53 @@ async function run() {
   console.log(`  Accuracy   : ${result.accuracy}`);
   console.log(`  Kills      : ${result.kills}`);
   console.log(`  Words typed: ${result.wordsTyped}`);
+  console.log(`  Submission : ${submissionStatus.trim()}`);
   console.log("══════════════════════════════════════\n");
 
   appendRunLog(result);
-  await browser.close();
+
+  // ── Download Scorecard ───────────────────────────────────────────────────
+  const isScoreScreen = await page.evaluate(
+    () => document.body.dataset.screen === "score"
+  ).catch(() => false);
+
+  if (isScoreScreen) {
+    try {
+      console.log("  Downloading scorecard image...");
+      const downloadPromise = page.waitForEvent('download', { timeout: 15000 });
+      await page.locator("#downloadScoreCardButton").click({ timeout: 5000 });
+      const download = await downloadPromise;
+
+      // Construct a clean filename and path in the system Downloads directory
+      const cleanCallSign = result.callSign.replace(/[^a-z0-9]/gi, "_");
+      const cleanScore = result.score.replace(/[^0-9]/g, "");
+      const systemFilename = `type-rift-score-${cleanCallSign}-${cleanScore || "0"}.png`;
+      const systemDownloadsDir = path.join(os.homedir(), "Downloads");
+      const systemDest = path.join(systemDownloadsDir, systemFilename);
+      const localDest = path.resolve("scorecard.png");
+
+      // Save to system downloads directory
+      await download.saveAs(systemDest);
+      console.log(`  Scorecard saved successfully to system Downloads: ${systemDest}`);
+
+      // Copy to local project directory as scorecard.png
+      try {
+        fs.copyFileSync(systemDest, localDest);
+        console.log(`  Also saved copy to project folder: ${localDest}\n`);
+      } catch (copyErr) {
+        console.log(`  [WARN] Failed to write copy to local project folder: ${copyErr.message}\n`);
+      }
+    } catch (err) {
+      console.log(`  [WARN] Scorecard download failed: ${err.message}\n`);
+    }
+  } else {
+    console.log("  [INFO] Score screen not active (run ended early). Skipping scorecard download.\n");
+  }
+
+  console.log("Browser kept open for review. Press Ctrl+C in this terminal to exit.");
+  while (true) {
+    await sleep(1000);
+  }
 }
 
 run().catch((err) => {
